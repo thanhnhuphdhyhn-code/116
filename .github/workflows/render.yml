@@ -1,0 +1,123 @@
+name: Render video cay cau bay
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "Số máy chạy song song (1-20)"
+        default: "20"
+        type: string
+      tieng_game:
+        description: "Có tiếng Minecraft"
+        default: true
+        type: boolean
+      max_mb:
+        description: "Dung lượng tối đa của video (MB), 0 = giữ nguyên nét nhất, không nén thêm"
+        default: "30"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      total: ${{ steps.p.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén
+        run: |
+          test -f project.zip || { echo "::error::Không thấy project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip
+          for f in render.py ci.py sound.py getjar.py film/scenes.py assets/kid.png assets/hunter.png assets/voice.mp3 assets/words.json; do
+            test -s "project/$f" || { echo "::error::project.zip thiếu $f"; exit 1; }
+          done
+      - name: Chia đoạn
+        id: p
+        env:
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          DUR=$(python3 -c "import re;s=open('project/film/scenes.py').read();print(round(float(re.search(r'^DUR = ([\d.]+)',s,re.M)[1])*int(re.search(r'^FPS = (\d+)',s,re.M)[1])))")
+          python3 project/ci.py plan "$DUR" "$JOBS"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén
+        run: unzip -q -o project.zip
+      - name: Cài đặt
+        run: |
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
+          for i in 1 2 3 4 5; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1 >/dev/null; then ok=1; break; fi
+            echo "apt lỗi, thử lại lần $i"; sleep $((i * 10))
+          done
+          test "${ok:-0}" = 1 || { echo "::error::Không cài được gói apt"; exit 1; }
+          python3 -m pip install --quiet --break-system-packages --retries 5 numpy==2.5.3 moderngl==5.13.0 pillow==13.0.0
+      - name: Tải file game 26.3 của Mojang
+        run: python3 project/getjar.py client.jar
+      - name: Render đoạn ${{ matrix.id }} (khung ${{ matrix.start }}-${{ matrix.end }})
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          mkdir -p parts
+          python3 project/render.py --jar client.jar --start ${{ matrix.start }} --end ${{ matrix.end }} --out parts/part_${{ matrix.id }}.mp4
+          python3 project/ci.py check parts/part_${{ matrix.id }}.mp4 $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.id }}
+          path: parts/part_${{ matrix.id }}.mp4
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén
+        run: unzip -q -o project.zip
+      - name: Cài đặt
+        run: |
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu*' -delete
+          for i in 1 2 3 4 5; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null; then ok=1; break; fi
+            echo "apt lỗi, thử lại lần $i"; sleep $((i * 10))
+          done
+          test "${ok:-0}" = 1 || { echo "::error::Không cài được gói apt"; exit 1; }
+          python3 -m pip install --quiet --break-system-packages --retries 5 numpy==2.5.3 moderngl==5.13.0 pillow==13.0.0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Trộn tiếng
+        env:
+          SFX: ${{ inputs.tieng_game }}
+        run: |
+          if [ "$SFX" = "true" ]; then python3 project/sound.py --cache sfx --out mix.wav
+          else python3 project/sound.py --cache sfx --out mix.wav --no-sfx; fi
+      - name: Ghép và kiểm tra số khung
+        env:
+          JOBS: ${{ inputs.jobs }}
+          MAX_MB: ${{ inputs.max_mb }}
+        run: python3 project/ci.py merge parts ${{ needs.plan.outputs.total }} mix.wav cay-cau-bay.mp4 "$MAX_MB" "$JOBS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-hoan-chinh
+          path: cay-cau-bay.mp4
+          compression-level: 0
+          if-no-files-found: warn
